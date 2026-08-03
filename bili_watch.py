@@ -109,6 +109,31 @@ def latest_video():
         return None  # 任何网络错误都静默, 等下次cron
 
 
+def latest_live():
+    """查UP主直播间状态。返回 {room_id, live_status, title, url} 或 None。
+
+    直播API (api.live.bilibili.com) 与视频API不同域, 风控宽松, 无需WBI签名。
+    live_status: 0=未开播, 1=直播中, 2=轮播中
+    """
+    try:
+        url = f"https://api.live.bilibili.com/room/v1/Room/getRoomInfoOld?mid={UID}"
+        d = http_get(url)
+        if d.get("code") != 0:
+            return None
+        data = d.get("data") or {}
+        room_id = data.get("roomid")
+        if not room_id:
+            return None
+        return {
+            "room_id": room_id,
+            "live_status": data.get("liveStatus", 0),
+            "title": data.get("title", ""),
+            "url": f"https://live.bilibili.com/{room_id}",
+        }
+    except Exception:
+        return None  # 失败静默, 等下次cron
+
+
 def load_state():
     try:
         with open(STATE_FILE, encoding="utf-8") as f:
@@ -124,24 +149,37 @@ def save_state(state):
 
 def main():
     state = load_state()
-    last_bvid = state.get("last_bvid")
 
+    # ===== 1. 视频监控 =====
     v = latest_video()
-    if v is None:
-        return  # 没拿到数据就静默, 下次再试
+    if v is not None:
+        if v["bvid"] != state.get("last_bvid"):
+            state["last_bvid"] = v["bvid"]
+            state["last_title"] = v["title"]
+            state["last_time"] = v["created"]
+            if state.get("_video_inited"):
+                # 已有基线, 新视频 -> 推送
+                ts = time.strftime("%m-%d %H:%M", time.localtime(v["created"]))
+                print(f"🔔 {UP_NAME} 发新视频啦!\n📺 {v['title']}\n🕐 发布于 {ts}\n🔗 {v['url']}")
+            else:
+                # 首次初始化: 只记录基线, 不推送
+                state["_video_inited"] = True
+                print(f"[初始化] {UP_NAME} 当前最新视频: {v['title']}")
+        elif not state.get("_video_inited"):
+            # 兼容旧格式state: bvid相同但缺初始化标记 -> 补标记, 不推送
+            state["_video_inited"] = True
 
-    if v["bvid"] == last_bvid:
-        return  # 没有新视频, 静默
+    # ===== 2. 直播监控 =====
+    live = latest_live()
+    if live is not None:
+        prev_status = state.get("last_live_status", -1)  # -1=从未记录
+        cur_status = live["live_status"]
+        state["last_live_status"] = cur_status
+        # 只有明确的 0->1 转变才推"开播" (避免首跑时已在直播中误报)
+        if prev_status == 0 and cur_status == 1:
+            print(f"🔴 {UP_NAME} 开播啦!\n🎮 {live['title']}\n🔗 {live['url']}")
 
-    save_state({"last_bvid": v["bvid"], "last_title": v["title"], "last_time": v["created"]})
-
-    if last_bvid is None:
-        # 首次运行: 只记录基线, 不推送 (避免一上来就轰炸)
-        print(f"[初始化] {UP_NAME} 当前最新视频: {v['title']}")
-        return
-
-    ts = time.strftime("%m-%d %H:%M", time.localtime(v["created"]))
-    print(f"🔔 {UP_NAME} 发新视频啦!\n📺 {v['title']}\n🕐 发布于 {ts}\n🔗 {v['url']}")
+    save_state(state)
 
 
 if __name__ == "__main__":
